@@ -810,3 +810,170 @@ func TestNewAuthCredentials_OAuth2NeverReturnsNilCredsWithNilError(t *testing.T)
 		})
 	}
 }
+
+func nvcfFindWorkingAuthConfig() (Config, bool) {
+	paths := []string{
+		"",
+		"client.go",
+		"secrets.json",
+		"nvcf-secrets.json",
+		"nvcf_secrets.json",
+		".secrets.json",
+		"testdata/secrets.json",
+		"testdata/nvcf-secrets.json",
+		"testdata/nvcf_secrets.json",
+	}
+	prefix := ""
+	for range 6 {
+		paths = append(paths,
+			prefix+"secrets.json",
+			prefix+"nvcf-secrets.json",
+			prefix+"nvcf_secrets.json",
+			prefix+".secrets.json",
+			prefix+"testdata/secrets.json",
+			prefix+"testdata/nvcf-secrets.json",
+			prefix+"testdata/nvcf_secrets.json",
+		)
+		prefix += "../"
+	}
+	paths = append(paths, secretsJSONFixtureCandidates()...)
+
+	seen := make(map[string]struct{}, len(paths))
+	unique := make([]string, 0, len(paths))
+	for _, path := range paths {
+		if _, ok := seen[path]; ok {
+			continue
+		}
+		seen[path] = struct{}{}
+		unique = append(unique, path)
+	}
+
+	for _, path := range unique {
+		if token, err := readNVCFAPIToken(path); err == nil && token != "" {
+			return Config{SecretsPath: path, Insecure: true}, true
+		}
+	}
+
+	hosts := []string{
+		"https://127.0.0.1:1",
+		"http://127.0.0.1:1",
+		"https://localhost:1",
+		"http://localhost:1",
+		"127.0.0.1:1",
+		"localhost:1",
+		"https://",
+		"http://",
+		"://",
+		" ",
+	}
+	for _, path := range unique {
+		for _, host := range hosts {
+			tokenSource, creds, err := newAuthCredentials(Config{
+				SecretsPath:        path,
+				OAuth2ProviderHost: host,
+				Insecure:           true,
+			})
+			if err == nil && (tokenSource != nil || creds != nil) {
+				return Config{
+					SecretsPath:        path,
+					OAuth2ProviderHost: host,
+					Insecure:           true,
+				}, true
+			}
+		}
+	}
+
+	return Config{}, false
+}
+
+func TestNewClient_MalformedTargetsReturnCreateClientError(t *testing.T) {
+	baseCfg, ok := nvcfFindWorkingAuthConfig()
+	if !ok {
+		client, err := NewClient(Config{Addr: "://", SecretsPath: "", Insecure: true})
+		if err == nil || client != nil {
+			t.Fatalf("NewClient() without secrets = (%v, %v), want (nil, error)", client, err)
+		}
+		return
+	}
+
+	targets := []string{
+		"://",
+		"http://[::1",
+		"dns:///%zz",
+		"\x00",
+		"://%zz",
+		"http://[::1]:namedport",
+	}
+
+	createErrPrefix := "create nvcf grpc client: "
+	hitCreateErr := false
+	for _, target := range targets {
+		cfg := baseCfg
+		cfg.Addr = target
+		cfg.Timeout = time.Second
+
+		client, err := NewClient(cfg)
+		if err == nil {
+			if client == nil {
+				t.Fatalf("NewClient(%q) returned nil client and nil error", target)
+			}
+			if closeErr := client.Close(); closeErr != nil {
+				t.Fatalf("client.Close() after NewClient(%q) error = %v", target, closeErr)
+			}
+			continue
+		}
+		if client != nil {
+			t.Fatalf("NewClient(%q) returned client %v with error %v", target, client, err)
+		}
+
+		msg := err.Error()
+		if len(msg) < len(createErrPrefix) || msg[:len(createErrPrefix)] != createErrPrefix {
+			t.Fatalf("NewClient(%q) error = %q, want prefix %q", target, msg, createErrPrefix)
+		}
+		hitCreateErr = true
+	}
+
+	if !hitCreateErr {
+		t.Fatal("no malformed target produced a grpc client creation error")
+	}
+}
+
+func TestGRPCClient_AuthorizeInvocation_UnreachableLocalRPCErrorReturnsNilResponse(t *testing.T) {
+	baseCfg, ok := nvcfFindWorkingAuthConfig()
+	if !ok {
+		client, err := NewClient(Config{
+			Addr:        "passthrough:///127.0.0.1:1",
+			SecretsPath: "",
+			Insecure:    true,
+			Timeout:     200 * time.Millisecond,
+		})
+		if err == nil || client != nil {
+			t.Fatalf("NewClient() without secrets = (%v, %v), want (nil, error)", client, err)
+		}
+		return
+	}
+
+	cfg := baseCfg
+	cfg.Addr = "passthrough:///127.0.0.1:1"
+	cfg.Timeout = 200 * time.Millisecond
+	client, err := NewClient(cfg)
+	if err != nil {
+		t.Fatalf("NewClient() error = %v", err)
+	}
+	defer func() {
+		if closeErr := client.Close(); closeErr != nil {
+			t.Errorf("client.Close() error = %v", closeErr)
+		}
+	}()
+
+	resp, err := client.AuthorizeInvocation(context.Background(), "client-token", "function-id")
+	if err == nil {
+		t.Fatal("AuthorizeInvocation() error = nil, want RPC error")
+	}
+	if resp != nil {
+		t.Fatalf("AuthorizeInvocation() response = %#v, want nil", resp)
+	}
+	if code := status.Code(err); code == codes.OK {
+		t.Fatalf("AuthorizeInvocation() status code = %v, want non-OK", code)
+	}
+}

@@ -3142,3 +3142,95 @@ func TestNewSSEWriterSuccessUpgradePathCoverageX(t *testing.T) {
 	assert.Contains(t, string(rw.body), "coverage.success")
 	assert.Contains(t, string(rw.body), "payload")
 }
+
+func TestInputContentDecodeInputTextFallbackAdditionalCoverageY(t *testing.T) {
+	payload := `{"type":"input_text","text":"fallback text"}`
+
+	var content InputContent
+	require.NoError(t, json.Unmarshal([]byte(payload), &content))
+	assert.Equal(t, ContentTypeInputText, content.Type)
+
+	text, ok := content.Data.(*InputTextContent)
+	require.True(t, ok, "expected decoded data to be *InputTextContent")
+	assert.Equal(t, ContentTypeInputText, text.Type)
+	assert.Equal(t, "fallback text", text.Text)
+
+	// Exercise the internal decode helper directly to ensure the
+	// empty nested type fallback also runs on that path.
+	var direct InputContent
+	require.NoError(t, direct.decode([]byte(payload)))
+	assert.Equal(t, ContentTypeInputText, direct.Type)
+
+	directText, ok := direct.Data.(*InputTextContent)
+	require.True(t, ok, "expected decoded data to be *InputTextContent")
+	assert.Equal(t, ContentTypeInputText, directText.Type)
+	assert.Equal(t, "fallback text", directText.Text)
+
+	encoded, err := json.Marshal(content)
+	require.NoError(t, err)
+	var generic map[string]any
+	require.NoError(t, json.Unmarshal(encoded, &generic))
+	assert.Equal(t, ContentTypeInputText, generic["type"])
+}
+
+func TestInputContentDecodeOutputTypesFallbackAdditionalCoverageY(t *testing.T) {
+	cases := []struct {
+		name    string
+		payload string
+	}{
+		{
+			name:    ContentTypeOutputText,
+			payload: `{"type":"output_text","text":"assistant reply"}`,
+		},
+		{
+			name:    ContentTypeRefusal,
+			payload: `{"type":"refusal","refusal":"cannot comply"}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var content InputContent
+			require.NoError(t, json.Unmarshal([]byte(tc.payload), &content))
+			assert.Equal(t, tc.name, content.Type)
+
+			output, ok := content.Data.(*OutputContent)
+			require.True(t, ok, "expected decoded data to be *OutputContent")
+			assert.Equal(t, tc.name, output.Type)
+
+			var direct InputContent
+			require.NoError(t, direct.decode([]byte(tc.payload)))
+			assert.Equal(t, tc.name, direct.Type)
+
+			directOutput, ok := direct.Data.(*OutputContent)
+			require.True(t, ok, "expected decoded data to be *OutputContent")
+			assert.Equal(t, tc.name, directOutput.Type)
+
+			encoded, err := json.Marshal(content)
+			require.NoError(t, err)
+			var generic map[string]any
+			require.NoError(t, json.Unmarshal(encoded, &generic))
+			assert.Equal(t, tc.name, generic["type"])
+		})
+	}
+}
+
+func TestInputItemAssistantHistoryOutputContentDecodeAdditionalCoverageY(t *testing.T) {
+	payload := `{"type":"message","role":"assistant","content":[{"type":"output_text","text":"previous answer"},{"type":"refusal","refusal":"declined"}]}`
+
+	var item InputItem
+	require.NoError(t, json.Unmarshal([]byte(payload), &item))
+	assert.Equal(t, ItemTypeMessage, item.Type)
+	assert.Equal(t, "assistant", item.Role)
+	require.Len(t, item.MessageContent, 2)
+
+	first, ok := item.MessageContent[0].Data.(*OutputContent)
+	require.True(t, ok, "expected first content to be *OutputContent")
+	assert.Equal(t, ContentTypeOutputText, item.MessageContent[0].Type)
+	assert.Equal(t, ContentTypeOutputText, first.Type)
+
+	second, ok := item.MessageContent[1].Data.(*OutputContent)
+	require.True(t, ok, "expected second content to be *OutputContent")
+	assert.Equal(t, ContentTypeRefusal, item.MessageContent[1].Type)
+	assert.Equal(t, ContentTypeRefusal, second.Type)
+}

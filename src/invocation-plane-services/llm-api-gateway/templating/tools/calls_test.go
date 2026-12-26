@@ -2590,3 +2590,71 @@ func TestGetToolCallJSONStringFromFunctionCall_EncoderRejectsUnencodableArgument
 		})
 	}
 }
+
+func TestGLMParseConfigParseTools_GroupLessRegexpFailsBeforeLoopAndRestoresPattern(t *testing.T) {
+	savedPattern := _glmToolCallPattern
+	require.NotNil(t, savedPattern)
+	defer func() {
+		_glmToolCallPattern = savedPattern
+	}()
+
+	_glmToolCallPattern = nil
+	err := json.Unmarshal(
+		[]byte(`"(?s)<tool_call>.*?</tool_call>"`),
+		&_glmToolCallPattern,
+	)
+	require.NoError(t, err)
+	require.NotNil(t, _glmToolCallPattern)
+
+	remaining, calls, err := (&GLMParseConfig{}).ParseTools(
+		Params{ParallelToolCalls: true},
+		"<tool_call>first</tool_call><tool_call>second</tool_call>",
+	)
+	require.ErrorIs(t, err, ErrToolParseFailed)
+	require.ErrorContains(t, err, "malformed tool call block")
+	require.Empty(t, remaining)
+	require.Nil(t, calls)
+
+	_glmToolCallPattern = savedPattern
+	require.Same(t, savedPattern, _glmToolCallPattern)
+	require.Equal(t, `(?s)<tool_call>(.*?)</tool_call>`, _glmToolCallPattern.String())
+}
+
+func TestGLMParseConfigParseTools_EmptyFirstBlockAndWhitespaceLaterBlockStops(t *testing.T) {
+	config := &GLMParseConfig{}
+
+	remaining, calls, err := config.ParseTools(Params{}, "<tool_call></tool_call>")
+	require.ErrorIs(t, err, ErrToolParseFailed)
+	require.ErrorContains(t, err, "empty or invalid function name")
+	require.Empty(t, remaining)
+	require.Nil(t, calls)
+
+	remaining, calls, err = config.ParseTools(
+		Params{ParallelToolCalls: true},
+		"prefix <tool_call>first</tool_call> between <tool_call>\n \t\n</tool_call> suffix",
+	)
+	require.NoError(t, err)
+	require.Equal(t, "prefix", remaining)
+	require.Len(t, calls, 1)
+}
+
+func TestGLMParseConfigParseTools_ParallelCountsAndNonParallelTruncates(t *testing.T) {
+	config := &GLMParseConfig{}
+	message := "<tool_call>first</tool_call> middle <tool_call>second</tool_call>"
+
+	remaining, calls, err := config.ParseTools(
+		Params{ParallelToolCalls: true},
+		message,
+	)
+	require.NoError(t, err)
+	require.Empty(t, remaining)
+	require.Len(t, calls, 2)
+
+	remaining, calls, err = config.ParseTools(
+		Params{ParallelToolCalls: false},
+		message,
+	)
+	require.NoError(t, err)
+	require.Empty(t, remaining)
+	require.Len(t, calls, 1)
+}

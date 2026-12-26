@@ -1549,3 +1549,96 @@ func TestValidatedNATSConfigAcceptsAddressWithUserPassword(t *testing.T) {
 		t.Fatalf("validatedNATSConfig() error = %v, want nil", err)
 	}
 }
+
+func TestWorkerRunnerForCaseFoldsPubSubTransport(t *testing.T) {
+	t.Parallel()
+
+	for _, transport := range []string{"pubsub", "PubSub", "PUBSUB"} {
+		transport := transport
+		t.Run(transport, func(t *testing.T) {
+			t.Parallel()
+
+			got, err := workerRunnerFor(transport)
+			if err != nil {
+				t.Fatalf("workerRunnerFor(%q) error = %v, want nil", transport, err)
+			}
+			if ptrOf(got) != ptrOf(runPubSubWorker) {
+				t.Fatalf("workerRunnerFor(%q) returned the wrong runner", transport)
+			}
+		})
+	}
+}
+
+func TestConnectNATSRejectsMalformedAddressWithEmbeddedCredentials(t *testing.T) {
+	t.Parallel()
+
+	cfg := config.Default()
+	cfg.RateLimitSync.ClusterName = "cluster-a"
+	if n := testSetNATSSettings(cfg, "nats://user:password@["); n == 0 {
+		t.Fatal("could not locate NATS settings in config")
+	}
+
+	if _, _, err := connectNATS(cfg); err == nil {
+		t.Fatal("connectNATS() error = nil, want malformed embedded-credential URL error")
+	}
+}
+
+func TestNewPublisherRuntimeNATSConnectErrorIsCaseInsensitive(t *testing.T) {
+	t.Parallel()
+
+	cfg := config.Default()
+	cfg.RateLimitSync.Transport = "NATS"
+	cfg.RateLimitSync.ClusterName = "cluster-a"
+	if n := testSetNATSSettings(cfg, "nats://["); n == 0 {
+		t.Fatal("could not locate NATS settings in config")
+	}
+
+	runtime, err := NewPublisherRuntime(cfg)
+	if err == nil {
+		t.Fatal("NewPublisherRuntime() error = nil, want malformed URL error")
+	}
+	if runtime != nil {
+		t.Fatalf("NewPublisherRuntime() runtime = %#v, want nil on connect error", runtime)
+	}
+}
+
+func TestRunNATSWorkerRejectsMalformedAddressWithEmbeddedCredentials(t *testing.T) {
+	t.Parallel()
+
+	cfg := config.Default()
+	cfg.RateLimitSync.Transport = "nats"
+	cfg.RateLimitSync.ClusterName = "cluster-a"
+	if n := testSetNATSSettings(cfg, "nats://user:password@["); n == 0 {
+		t.Fatal("could not locate NATS settings in config")
+	}
+
+	err := runNATSWorker(context.Background(), cfg, nil)
+	if err == nil {
+		t.Fatal("runNATSWorker() error = nil, want malformed URL error")
+	}
+}
+
+func TestNewStopInvokesHookOnceUnderConcurrency(t *testing.T) {
+	t.Parallel()
+
+	const workers = 16
+	calls := make(chan struct{}, workers)
+	done := make(chan struct{}, workers)
+	stop := newStop(func() {
+		calls <- struct{}{}
+	})
+
+	for i := 0; i < workers; i++ {
+		go func() {
+			stop()
+			done <- struct{}{}
+		}()
+	}
+	for i := 0; i < workers; i++ {
+		<-done
+	}
+
+	if got := len(calls); got != 1 {
+		t.Fatalf("stop invocations = %d, want 1", got)
+	}
+}

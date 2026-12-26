@@ -638,3 +638,94 @@ func TestNewK8sDiscovery_MalformedInClusterHostExercisesClientCreationError(t *t
 
 	require.Contains(t, err.Error(), "invalid")
 }
+
+func TestDefaultEnv_WanIsSupported(t *testing.T) {
+	require.Equal(t, "wan", defaultEnv("wan"))
+	require.Equal(t, "wan", defaultEnv("WAN"))
+	require.NotNil(t, olricconfig.New(defaultEnv("WAN")))
+}
+
+func TestNewOlricConfig_WanEnvironmentWithStaticPeers(t *testing.T) {
+	t.Setenv(PodNamespaceEnv, "namespace-ignored-by-static-peers")
+
+	oc, mode, startupTimeout, shutdownTimeout, err := newOlricConfig(config.OlricConfig{
+		Environment: "WAN",
+		Peers:       []string{"10.20.30.40:3320"},
+	})
+
+	require.NoError(t, err)
+	require.NotNil(t, oc)
+	require.Equal(t, "static", mode)
+	require.Equal(t, []string{"10.20.30.40:3320"}, oc.Peers)
+	require.Greater(t, int64(startupTimeout), int64(0))
+	require.Equal(t, int64(DefaultOlricShutdownTimeout), int64(shutdownTimeout))
+}
+
+func TestNewOlricNode_InvalidBindAddressReturnsError(t *testing.T) {
+	t.Setenv(PodNamespaceEnv, "")
+
+	node, err := NewOlricNode(t.Context(), config.OlricConfig{
+		Environment:        "WAN",
+		BindAddr:           "not-a-valid-ip-address",
+		BindPort:           16541,
+		MemberlistBindAddr: "127.0.0.1",
+		MemberlistBindPort: 16542,
+		StartupTimeout:     1000000,
+		ShutdownTimeout:    100000000,
+	})
+
+	require.Nil(t, node)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "olric")
+}
+
+func TestConfigureDiscovery_K8sEmptySelectorReturnsError(t *testing.T) {
+	t.Setenv(PodNamespaceEnv, "default")
+
+	oc := olricconfig.New("local")
+	mode, err := configureDiscovery(oc, config.OlricConfig{})
+
+	require.Error(t, err)
+	require.Empty(t, mode)
+	require.Nil(t, oc.ServiceDiscovery)
+}
+
+// TestK8sDiscovery_InClusterConstructionCoversClientAndPeerPaths exercises the
+// in-cluster construction path when a service account token is available. If the
+// test environment is outside a pod, it verifies the token-missing failure path
+// instead of relying on cluster state.
+func TestK8sDiscovery_InClusterConstructionCoversClientAndPeerPaths(t *testing.T) {
+	t.Setenv(PodNamespaceEnv, "olric-test-ns")
+	t.Setenv("KUBERNETES_SERVICE_HOST", "127.0.0.1")
+	t.Setenv("KUBERNETES_SERVICE_PORT", "1")
+
+	d, err := NewK8sDiscovery(nil, "app.kubernetes.io/part-of=llm-api-gateway")
+	if err != nil {
+		require.Contains(t, err.Error(), "token")
+		return
+	}
+
+	require.NotNil(t, d)
+	require.Equal(t, "olric-test-ns", d.namespace)
+	require.Equal(t, "app.kubernetes.io/part-of=llm-api-gateway", d.labelSelector)
+	require.Nil(t, d.ctx)
+	require.NotNil(t, d.clientset)
+
+	// The configured API server is a closed loopback port, so List returns an
+	// error without contacting an external endpoint.
+	_, err = d.DiscoverPeers()
+	require.Error(t, err)
+}
+
+// TestK8sDiscovery_InClusterClientCreationErrorCoversMalformedHostPath
+// exercises the kubernetes.NewForConfig error branch when an in-cluster token
+// is available. Outside a pod it verifies the earlier token-read failure path.
+func TestK8sDiscovery_InClusterClientCreationErrorCoversMalformedHostPath(t *testing.T) {
+	t.Setenv(PodNamespaceEnv, "olric-test-ns")
+	t.Setenv("KUBERNETES_SERVICE_HOST", "[")
+	t.Setenv("KUBERNETES_SERVICE_PORT", "443")
+
+	d, err := NewK8sDiscovery(nil, "app=test")
+	require.Error(t, err)
+	require.Nil(t, d)
+}

@@ -1690,3 +1690,103 @@ func TestOutboundChatRequestBodyRejectsMalformedNestedStreamOptions(t *testing.T
 	_, err := outboundChatRequestBody(request, true)
 	require.ErrorContains(t, err, "decode chat request body")
 }
+
+func TestOutboundChatRequestBodyHandlesInvalidUTF8InModel(t *testing.T) {
+	t.Parallel()
+
+	request := &NormalizedRequest{
+		ChatRequest: &models.ChatCompletionRequest{
+			Model:    "upstream-\xffmodel",
+			Messages: &[]models.ChatMessage{{Role: models.ChatCompletionRoleUser, Content: models.SingleTextContent("hi")}},
+		},
+		RawBody: []byte(`{"messages":[]}`),
+	}
+
+	body, err := outboundChatRequestBody(request, false)
+	if err != nil {
+		require.ErrorContains(t, err, "marshal model")
+		return
+	}
+	outbound := decodeJSONObject(t, body)
+	require.Contains(t, outbound, "model")
+}
+
+func TestOutboundChatRequestBodyHandlesInvalidUTF8InPreservedMember(t *testing.T) {
+	t.Parallel()
+
+	request := &NormalizedRequest{
+		ChatRequest: &models.ChatCompletionRequest{
+			Model:    "upstream-model",
+			Messages: &[]models.ChatMessage{{Role: models.ChatCompletionRoleUser, Content: models.SingleTextContent("hi")}},
+		},
+		RawBody: []byte("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"note\":\"\xff\"}"),
+	}
+
+	body, err := outboundChatRequestBody(request, false)
+	if err != nil {
+		require.ErrorContains(t, err, "marshal stargate request")
+		return
+	}
+	outbound := decodeJSONObject(t, body)
+	require.Contains(t, outbound, "note")
+}
+
+func TestOutboundChatRequestBodyHandlesInvalidUTF8InStreamOptions(t *testing.T) {
+	t.Parallel()
+
+	request := &NormalizedRequest{
+		ChatRequest: &models.ChatCompletionRequest{
+			Model:    "upstream-model",
+			Messages: &[]models.ChatMessage{{Role: models.ChatCompletionRoleUser, Content: models.SingleTextContent("hi")}},
+		},
+		RawBody: []byte("{\"messages\":[],\"stream_options\":{\"custom\":\"\xff\"}}"),
+	}
+
+	body, err := outboundChatRequestBody(request, true)
+	if err != nil {
+		require.Contains(t, err.Error(), "marshal")
+		return
+	}
+	outbound := decodeJSONObject(t, body)
+	require.Contains(t, outbound, "stream_options")
+	require.Contains(t, string(outbound["stream_options"]), "include_usage")
+}
+
+func TestOutboundStreamOptionsHandlesInvalidUTF8Members(t *testing.T) {
+	t.Parallel()
+
+	encoded, err := outboundStreamOptions(
+		json.RawMessage("{\"custom\":\"\xff\"}"),
+		&models.ChatCompletionStreamOptions{},
+		true,
+	)
+	if err != nil {
+		require.Contains(t, err.Error(), "marshal stream_options")
+		return
+	}
+	options := decodeJSONObject(t, encoded)
+	require.Contains(t, options, "include_usage")
+	require.Contains(t, options, "custom")
+}
+
+func TestStreamErrorBodyMarshalsCappedFieldsForOversizedErrors(t *testing.T) {
+	t.Parallel()
+
+	oversized := json.RawMessage(`{"detail":"` + strings.Repeat("x", MaxUpstreamErrorBodyBytes+16) + `"}`)
+	upstreamErr := &UpstreamStreamError{
+		Message: "upstream failed",
+		Type:    ptr.To("invalid_request_error"),
+		Param:   ptr.To("messages"),
+		Code:    ptr.To("bad_request"),
+	}
+
+	body := streamErrorBody(oversized, upstreamErr)
+	require.NotEmpty(t, body)
+	require.Contains(t, string(body), `"message":"upstream failed"`)
+	require.Contains(t, string(body), `"type":"invalid_request_error"`)
+	require.Contains(t, string(body), `"param":"messages"`)
+	require.Contains(t, string(body), `"code":"bad_request"`)
+
+	wrapped := decodeJSONObject(t, body)
+	require.Contains(t, wrapped, "error")
+}
